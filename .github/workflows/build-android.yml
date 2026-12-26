@@ -1,0 +1,216 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      runtime:
+        description: "amethyst = launcher + runtime que executa o Minecraft | nenhum = só o launcher (build rápido)"
+        type: choice
+        options: [amethyst, nenhum]
+        default: amethyst
+      ms_client_id:
+        description: "Client ID do app Azure (login Microsoft). Vazio = usa o segredo MS_CLIENT_ID; também dá para colar no app."
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: write   # necessário para publicar o APK em Releases (download direto no celular)
+
+concurrency:
+  group: build-android-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PINNED_AMETHYST: 9423d6054115767b56de7ed0b83ed18fc1eba3c2   # commit do Amethyst-Android sobre o qual o overlay foi validado
+  NDK_VERSION: 27.3.13750724
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    env:
+      RUNTIME: ${{ inputs.runtime }}
+    steps:
+      - name: Código do repositório
+        uses: actions/checkout@v4
+
+      - name: Preparar o projeto (descompacta o ZIP se o repositório só tiver o ZIP)
+        run: |
+          if [ ! -d estelar ]; then
+            ZIP=""
+            for f in Estelar-Launcher-Projeto*.zip; do if [ -e "$f" ]; then ZIP="$f"; break; fi; done
+            test -n "$ZIP" || { echo "::error::Não achei a pasta estelar/ nem o Estelar-Launcher-Projeto.zip na raiz do repositório"; exit 1; }
+            mkdir -p _proj
+            unzip -q -o "$ZIP" -d _proj
+            cp -a _proj/. .
+            rm -rf _proj
+          fi
+          test -f estelar/src/main/cpp/CMakeLists.txt
+          mkdir -p build/logs
+          ls
+
+      - name: JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Android NDK ${{ env.NDK_VERSION }}, plataforma 34 e Ninja
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$SM" || { echo "::error::sdkmanager não encontrado em $SM"; exit 1; }
+          (yes | "$SM" --licenses > /dev/null 2>&1) || true
+          mkdir -p build/logs
+          "$SM" --install "ndk;${NDK_VERSION}" "platforms;android-34" "build-tools;34.0.0" > build/logs/0-sdk.log 2>&1 || { cat build/logs/0-sdk.log; exit 1; }
+          echo "ANDROID_NDK_HOME=$SDK/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          command -v ninja > /dev/null || sudo apt-get install -y -qq ninja-build
+          cmake --version | head -n1
+
+      - name: Cache das dependências nativas (mbedTLS + libcurl)
+        uses: actions/cache@v4
+        with:
+          path: build/deps
+          key: native-deps-${{ runner.os }}-ndk${{ env.NDK_VERSION }}-${{ hashFiles('scripts/build-native-deps.sh') }}
+
+      - name: Compilar mbedTLS + libcurl para Android (arm64-v8a)
+        run: |
+          set -euo pipefail
+          scripts/build-native-deps.sh build/deps 2>&1 | tee build/logs/1-dependencias-nativas.log
+
+      - name: Baixar certificados raiz (cacert.pem)
+        run: |
+          mkdir -p estelar/src/main/assets
+          curl -fsSL https://curl.se/ca/cacert.pem -o estelar/src/main/assets/cacert.pem
+          test "$(wc -c < estelar/src/main/assets/cacert.pem)" -gt 100000
+
+      - name: Compilar o launcher (C++17 + Raylib + JNI) para arm64-v8a
+        env:
+          MS_CLIENT_ID: ${{ inputs.ms_client_id || secrets.MS_CLIENT_ID }}
+        run: |
+          set -euo pipefail
+          scripts/build-estelar-native.sh build/deps build/jni "$MS_CLIENT_ID" 2>&1 | tee build/logs/2-launcher-nativo.log
+
+      # ---------- build COM runtime: Gradle do Amethyst + overlay do Estelar ----------
+      - name: Baixar o runtime (Amethyst-Android, commit fixado, com submódulos)
+        if: inputs.runtime == 'amethyst'
+        uses: actions/checkout@v4
+        with:
+          repository: AngelAuraMC/Amethyst-Android
+          ref: ${{ env.PINNED_AMETHYST }}
+          submodules: recursive
+          path: amethyst
+
+      - name: JRE 8 embutido (opcional; se o artefato expirou o build segue e JRE 17/21 são baixados no 1º uso)
+        if: inputs.runtime == 'amethyst'
+        continue-on-error: true
+        uses: dawidd6/action-download-artifact@v9
+        with:
+          workflow: build.yml
+          path: amethyst/app_pojavlauncher/src/main/assets/components/jre
+          workflow_conclusion: completed
+          repo: AngelAuraMC/angelauramc-openjdk-build
+          branch: buildjre8
+          name: jre8-pojav
+
+      - name: Aplicar o Estelar sobre o Amethyst
+        if: inputs.runtime == 'amethyst'
+        run: |
+          set -euo pipefail
+          python3 overlay/amethyst/apply.py amethyst . build/jni 2>&1 | tee build/logs/3-overlay.log
+
+      - name: Gradle 9.6.1 (versão do Amethyst)
+        if: inputs.runtime == 'amethyst'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          validate-wrappers: false
+          gradle-version: "9.6.1"
+
+      - name: Compilar o APK (Amethyst + Estelar)
+        if: inputs.runtime == 'amethyst'
+        working-directory: amethyst
+        run: |
+          set -euo pipefail
+          ./scripts/languagelist_updater.sh
+          gradle :app_pojavlauncher:assembleDebug --stacktrace 2>&1 | tee ../build/logs/4-gradle-amethyst.log
+
+      # ---------- build SEM runtime: só o launcher ----------
+      - name: Gradle 8.11 (projeto host)
+        if: inputs.runtime == 'nenhum'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11"
+
+      - name: Compilar o APK (só o launcher)
+        if: inputs.runtime == 'nenhum'
+        run: |
+          set -euo pipefail
+          gradle -p host :app:assembleDebug --stacktrace 2>&1 | tee build/logs/4-gradle-host.log
+
+      # ---------- resultado ----------
+      - name: Reunir e verificar o APK
+        run: |
+          set -euo pipefail
+          if [ "$RUNTIME" = "amethyst" ]; then
+            SRC=amethyst/app_pojavlauncher/build/outputs/apk/debug/app_pojavlauncher-debug.apk
+          else
+            SRC=host/app/build/outputs/apk/debug/app-debug.apk
+          fi
+          test -s "$SRC" || { echo "::error::APK não encontrado em $SRC"; exit 1; }
+          mkdir -p out
+          cp "$SRC" out/Estelar-Launcher.apk
+          unzip -l out/Estelar-Launcher.apk | grep -q "lib/arm64-v8a/libestelar.so" || { echo "::error::libestelar.so não está no APK"; exit 1; }
+          unzip -tq out/Estelar-Launcher.apk > /dev/null || { echo "::error::APK corrompido (falha no teste de integridade)"; exit 1; }
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          "$SDK/build-tools/34.0.0/apksigner" verify out/Estelar-Launcher.apk || { echo "::error::assinatura do APK inválida"; exit 1; }
+          ls -l out/Estelar-Launcher.apk
+          sha256sum out/Estelar-Launcher.apk | tee out/Estelar-Launcher.apk.sha256
+          echo "APK gerado: Estelar-Launcher.apk (runtime: $RUNTIME)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Disponibilizar o APK (aba Actions > esta execução > Artifacts)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Estelar-Launcher
+          path: |
+            out/Estelar-Launcher.apk
+            out/Estelar-Launcher.apk.sha256
+          if-no-files-found: error
+          # NÃO usar compression-level: 0: o ZIP sai num formato que muitos apps do Android recusam ("CRC inválido")
+
+      - name: Publicar o APK em Releases (baixa o .apk direto, sem ZIP)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "apk-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}" out/Estelar-Launcher.apk out/Estelar-Launcher.apk.sha256 \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Estelar Launcher - build ${GITHUB_RUN_NUMBER}" \
+            --notes "APK gerado pelo GitHub Actions (runtime: $RUNTIME). Baixe o Estelar-Launcher.apk e instale." --latest
+          echo "Download direto: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases" >> "$GITHUB_STEP_SUMMARY"
+
+      # ---------- diagnóstico: se algo falhar, o erro aparece na aba Summary desta execução ----------
+      - name: Resumo do erro (aba Summary da execução)
+        if: failure()
+        run: |
+          {
+            echo "## O build falhou"
+            echo "Copie os blocos abaixo e envie ao assistente."
+            for f in build/logs/*.log; do
+              [ -f "$f" ] || continue
+              echo "### $(basename "$f")"
+              echo '```'
+              grep -nE "error:|Error:|ERROR|FAILED|undefined reference|fatal error|What went wrong|Execution failed" "$f" | tail -n 25 || true
+              echo "--- final do log ---"
+              tail -n 30 "$f"
+              echo '```'
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Guardar os logs do build
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-do-build
+          path: build/logs
+          if-no-files-found: ignore
